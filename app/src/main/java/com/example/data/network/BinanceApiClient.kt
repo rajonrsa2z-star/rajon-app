@@ -1,0 +1,631 @@
+package com.example.data.network
+
+import com.example.data.model.Candle
+import com.example.data.model.FeedSource
+import com.example.data.model.FuturesPosition
+import com.example.data.model.PendingOrder
+import com.example.data.model.SignalSide
+import com.example.data.model.SymbolMeta
+import com.example.data.model.Timeframe
+import com.example.data.model.TokenTicker
+import com.example.data.model.WalletSnapshot
+import com.example.data.security.BinanceCredentials
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.FormBody
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
+import kotlin.math.floor
+import kotlin.math.log10
+import kotlin.math.max
+
+data class MarketSnapshotResult(
+    val tickers: List<TokenTicker>,
+    val symbolMeta: Map<String, SymbolMeta>,
+    val source: FeedSource
+)
+
+data class AccountSyncResult(
+    val wallet: WalletSnapshot,
+    val positions: List<FuturesPosition>,
+    val openOrders: List<PendingOrder>
+)
+
+data class OrderExecutionResult(
+    val success: Boolean,
+    val orderId: String = "",
+    val avgPrice: Double = 0.0,
+    val executedQty: Double = 0.0,
+    val errorMessage: String? = null
+)
+
+/**
+ * Handles all public market data (with automatic VPN-free fallback chain)
+ * and HMAC-SHA256 signed Binance USDT-M Futures private API requests.
+ */
+class BinanceApiClient {
+
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(9, TimeUnit.SECONDS)
+        .writeTimeout(9, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    @Volatile
+    private var activeSource: FeedSource = FeedSource.NONE
+
+    @Volatile
+    private var cachedMeta: Map<String, SymbolMeta> = emptyMap()
+
+    @Volatile
+    private var binanceTimeOffsetMs: Long = 0L
+
+    @Volatile
+    private var lastTimeSyncMs: Long = 0L
+
+    fun currentFeedSource(): FeedSource = activeSource
+
+    /**
+     * Fetches ALL active USDT-M Perpetual Futures symbols + live 24h tickers.
+     * Automatic fallback chain ensures tokens load even where fapi.binance.com is geo-blocked:
+     *   1) Binance Futures Public (fapi.binance.com)
+     *   2) Bybit USDT Linear Perps Public (api.bybit.com)
+     *   3) Binance Vision Public Mirror (data-api.binance.vision)
+     */
+    suspend fun fetchAllMarketTickers(): MarketSnapshotResult = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+
+        // 1. Try official Binance Futures public endpoint first
+        try {
+            val meta = if (cachedMeta.isEmpty() || activeSource != FeedSource.BINANCE_FUTURES) {
+                fetchBinanceFuturesExchangeInfo()
+            } else cachedMeta
+
+            val tickerJson = getString("$BINANCE_FAPI_URL/fapi/v1/ticker/24hr")
+            val arr = JSONArray(tickerJson)
+            val result = ArrayList<TokenTicker>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val symbol = obj.optString("symbol")
+                if (!symbol.endsWith("USDT")) continue
+                if (meta.isNotEmpty() && !meta.containsKey(symbol)) continue
+                val last = obj.optString("lastPrice").toDoubleOrNull() ?: continue
+                if (last <= 0.0) continue
+                val base = meta[symbol]?.baseAsset ?: symbol.removeSuffix("USDT")
+                result.add(
+                    TokenTicker(
+                        symbol = symbol,
+                        baseAsset = base,
+                        lastPrice = last,
+                        priceChangePercent = obj.optString("priceChangePercent").toDoubleOrNull() ?: 0.0,
+                        quoteVolume24h = obj.optString("quoteVolume").toDoubleOrNull() ?: 0.0,
+                        high24h = obj.optString("highPrice").toDoubleOrNull() ?: last,
+                        low24h = obj.optString("lowPrice").toDoubleOrNull() ?: last,
+                        updatedAtMs = now
+                    )
+                )
+            }
+            if (result.isNotEmpty()) {
+                activeSource = FeedSource.BINANCE_FUTURES
+                cachedMeta = meta
+                return@withContext MarketSnapshotResult(result, meta, FeedSource.BINANCE_FUTURES)
+            }
+        } catch (_: Exception) {
+            // Fall through to next public mirror
+        }
+
+        // 2. Fallback: Bybit Linear USDT Perpetuals (widely accessible without VPN)
+        try {
+            val body = getString("$BYBIT_PUBLIC_URL/v5/market/tickers?category=linear")
+            val root = JSONObject(body)
+            val list = root.getJSONObject("result").getJSONArray("list")
+            val result = ArrayList<TokenTicker>(list.length())
+            val metaMap = HashMap<String, SymbolMeta>(list.length())
+            for (i in 0 until list.length()) {
+                val obj = list.getJSONObject(i)
+                val symbol = obj.optString("symbol")
+                if (!symbol.endsWith("USDT")) continue
+                val last = obj.optString("lastPrice").toDoubleOrNull() ?: continue
+                if (last <= 0.0) continue
+                val base = symbol.removeSuffix("USDT")
+                val pct24 = (obj.optString("price24hPcnt").toDoubleOrNull() ?: 0.0) * 100.0
+                val turnover = obj.optString("turnover24h").toDoubleOrNull() ?: 0.0
+                result.add(
+                    TokenTicker(
+                        symbol = symbol,
+                        baseAsset = base,
+                        lastPrice = last,
+                        priceChangePercent = pct24,
+                        quoteVolume24h = turnover,
+                        high24h = obj.optString("highPrice24h").toDoubleOrNull() ?: last,
+                        low24h = obj.optString("lowPrice24h").toDoubleOrNull() ?: last,
+                        updatedAtMs = now
+                    )
+                )
+                metaMap[symbol] = SymbolMeta(symbol, base, "USDT")
+            }
+            if (result.isNotEmpty()) {
+                activeSource = FeedSource.BYBIT_PERP
+                cachedMeta = metaMap
+                return@withContext MarketSnapshotResult(result, metaMap, FeedSource.BYBIT_PERP)
+            }
+        } catch (_: Exception) {
+            // Fall through to Binance Vision public mirror
+        }
+
+        // 3. Fallback: Binance official un-geoblocked public market data mirror
+        try {
+            val body = getString("$BINANCE_VISION_URL/api/v3/ticker/24hr")
+            val arr = JSONArray(body)
+            val result = ArrayList<TokenTicker>(arr.length())
+            val metaMap = HashMap<String, SymbolMeta>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val symbol = obj.optString("symbol")
+                if (!symbol.endsWith("USDT")) continue
+                // Skip leveraged spot tokens to keep list clean like futures
+                if (symbol.endsWith("UPUSDT") || symbol.endsWith("DOWNUSDT") ||
+                    symbol.endsWith("BULLUSDT") || symbol.endsWith("BEARUSDT")
+                ) continue
+                val last = obj.optString("lastPrice").toDoubleOrNull() ?: continue
+                if (last <= 0.0) continue
+                val vol = obj.optString("quoteVolume").toDoubleOrNull() ?: 0.0
+                if (vol <= 0.0) continue
+                val base = symbol.removeSuffix("USDT")
+                result.add(
+                    TokenTicker(
+                        symbol = symbol,
+                        baseAsset = base,
+                        lastPrice = last,
+                        priceChangePercent = obj.optString("priceChangePercent").toDoubleOrNull() ?: 0.0,
+                        quoteVolume24h = vol,
+                        high24h = obj.optString("highPrice").toDoubleOrNull() ?: last,
+                        low24h = obj.optString("lowPrice").toDoubleOrNull() ?: last,
+                        updatedAtMs = now
+                    )
+                )
+                metaMap[symbol] = SymbolMeta(symbol, base, "USDT")
+            }
+            if (result.isNotEmpty()) {
+                activeSource = FeedSource.BINANCE_VISION
+                cachedMeta = metaMap
+                return@withContext MarketSnapshotResult(result, metaMap, FeedSource.BINANCE_VISION)
+            }
+            activeSource = FeedSource.NONE
+            throw IllegalStateException("Empty market response")
+        } catch (e: Exception) {
+            activeSource = FeedSource.NONE
+            throw e
+        }
+    }
+
+    /**
+     * Fetches OHLCV klines matching the active public market data feed.
+     */
+    suspend fun fetchKlines(
+        symbol: String,
+        timeframe: Timeframe,
+        limit: Int = 65
+    ): List<Candle> = withContext(Dispatchers.IO) {
+        val safeSymbol = symbol.uppercase().filter { it.isLetterOrDigit() }
+        if (safeSymbol.isEmpty()) return@withContext emptyList()
+
+        val source = activeSource
+        return@withContext when (source) {
+            FeedSource.BINANCE_FUTURES -> fetchBinanceKlines(
+                "$BINANCE_FAPI_URL/fapi/v1/klines?symbol=$safeSymbol&interval=${timeframe.binanceInterval}&limit=$limit"
+            )
+            FeedSource.BYBIT_PERP -> fetchBybitKlines(safeSymbol, timeframe, limit)
+            FeedSource.BINANCE_VISION -> fetchBinanceKlines(
+                "$BINANCE_VISION_URL/api/v3/klines?symbol=$safeSymbol&interval=${timeframe.binanceInterval}&limit=$limit"
+            )
+            FeedSource.NONE -> emptyList()
+        }
+    }
+
+    private fun fetchBinanceFuturesExchangeInfo(): Map<String, SymbolMeta> {
+        val json = getString("$BINANCE_FAPI_URL/fapi/v1/exchangeInfo")
+        val symbols = JSONObject(json).getJSONArray("symbols")
+        val map = HashMap<String, SymbolMeta>(symbols.length())
+        for (i in 0 until symbols.length()) {
+            val s = symbols.getJSONObject(i)
+            val status = s.optString("status")
+            val contractType = s.optString("contractType")
+            val quote = s.optString("quoteAsset")
+            if (status != "TRADING" || quote != "USDT") continue
+            if (contractType.isNotEmpty() && contractType != "PERPETUAL") continue
+
+            val sym = s.optString("symbol")
+            val base = s.optString("baseAsset", sym.removeSuffix("USDT"))
+            val qtyPrec = s.optInt("quantityPrecision", 3)
+            val pricePrec = s.optInt("pricePrecision", 4)
+            var stepSize = 0.001
+            var tickSize = 0.0001
+            val filters = s.optJSONArray("filters")
+            if (filters != null) {
+                for (f in 0 until filters.length()) {
+                    val fo = filters.getJSONObject(f)
+                    when (fo.optString("filterType")) {
+                        "LOT_SIZE" -> stepSize = fo.optString("stepSize").toDoubleOrNull() ?: stepSize
+                        "PRICE_FILTER" -> tickSize = fo.optString("tickSize").toDoubleOrNull() ?: tickSize
+                    }
+                }
+            }
+            map[sym] = SymbolMeta(sym, base, quote, stepSize, tickSize, qtyPrec, pricePrec)
+        }
+        return map
+    }
+
+    private fun fetchBinanceKlines(url: String): List<Candle> {
+        val body = getString(url)
+        val arr = JSONArray(body)
+        val candles = ArrayList<Candle>(arr.length())
+        for (i in 0 until arr.length()) {
+            val row = arr.getJSONArray(i)
+            candles.add(
+                Candle(
+                    openTime = row.getLong(0),
+                    open = row.getString(1).toDoubleOrNull() ?: 0.0,
+                    high = row.getString(2).toDoubleOrNull() ?: 0.0,
+                    low = row.getString(3).toDoubleOrNull() ?: 0.0,
+                    close = row.getString(4).toDoubleOrNull() ?: 0.0,
+                    volume = row.getString(5).toDoubleOrNull() ?: 0.0,
+                    closeTime = row.optLong(6, 0L)
+                )
+            )
+        }
+        return candles
+    }
+
+    private fun fetchBybitKlines(symbol: String, timeframe: Timeframe, limit: Int): List<Candle> {
+        val url = "$BYBIT_PUBLIC_URL/v5/market/kline?category=linear&symbol=$symbol&interval=${timeframe.bybitInterval}&limit=$limit"
+        val body = getString(url)
+        val list = JSONObject(body).getJSONObject("result").getJSONArray("list")
+        val candles = ArrayList<Candle>(list.length())
+        // Bybit returns newest-first -> reverse to oldest-first
+        for (i in list.length() - 1 downTo 0) {
+            val row = list.getJSONArray(i)
+            val openTime = row.getString(0).toLongOrNull() ?: 0L
+            candles.add(
+                Candle(
+                    openTime = openTime,
+                    open = row.getString(1).toDoubleOrNull() ?: 0.0,
+                    high = row.getString(2).toDoubleOrNull() ?: 0.0,
+                    low = row.getString(3).toDoubleOrNull() ?: 0.0,
+                    close = row.getString(4).toDoubleOrNull() ?: 0.0,
+                    volume = row.getString(5).toDoubleOrNull() ?: 0.0,
+                    closeTime = openTime
+                )
+            )
+        }
+        return candles
+    }
+
+    // ==================== SIGNED BINANCE FUTURES PRIVATE API ====================
+
+    private fun baseUrl(creds: BinanceCredentials): String =
+        if (creds.useTestnet) BINANCE_TESTNET_URL else BINANCE_FAPI_URL
+
+    private fun syncServerTimeIfNeeded(creds: BinanceCredentials) {
+        val now = System.currentTimeMillis()
+        if (now - lastTimeSyncMs < 60_000L && lastTimeSyncMs != 0L) return
+        try {
+            val json = getString("${baseUrl(creds)}/fapi/v1/time")
+            val serverTime = JSONObject(json).getLong("serverTime")
+            binanceTimeOffsetMs = serverTime - System.currentTimeMillis()
+            lastTimeSyncMs = now
+        } catch (_: Exception) {
+            // Keep existing offset
+        }
+    }
+
+    private fun signedTimestamp(): Long = System.currentTimeMillis() + binanceTimeOffsetMs
+
+    suspend fun fetchLiveAccount(
+        creds: BinanceCredentials,
+        tpDollarsDefault: Double,
+        slDollarsDefault: Double
+    ): AccountSyncResult = withContext(Dispatchers.IO) {
+        syncServerTimeIfNeeded(creds)
+        val base = baseUrl(creds)
+
+        val accountBody = signedRequest(creds, "GET", "$base/fapi/v2/account", emptyList())
+        val acct = JSONObject(accountBody)
+        val avail = acct.optString("availableBalance").toDoubleOrNull() ?: 0.0
+        val totalMargin = acct.optString("totalMarginBalance").toDoubleOrNull() ?: 0.0
+        val initialMargin = acct.optString("totalInitialMargin").toDoubleOrNull() ?: 0.0
+        val unrealPnl = acct.optString("totalUnrealizedProfit").toDoubleOrNull() ?: 0.0
+
+        val posBody = signedRequest(creds, "GET", "$base/fapi/v2/positionRisk", emptyList())
+        val posArr = JSONArray(posBody)
+        val positions = ArrayList<FuturesPosition>()
+        for (i in 0 until posArr.length()) {
+            val p = posArr.getJSONObject(i)
+            val amt = p.optString("positionAmt").toDoubleOrNull() ?: 0.0
+            if (amt == 0.0) continue
+            val symbol = p.optString("symbol")
+            val entry = p.optString("entryPrice").toDoubleOrNull() ?: 0.0
+            val mark = p.optString("markPrice").toDoubleOrNull() ?: entry
+            val lev = p.optString("leverage").toIntOrNull() ?: 10
+            val pnl = p.optString("unRealizedProfit").toDoubleOrNull() ?: 0.0
+            val isolatedMargin = p.optString("isolatedMargin").toDoubleOrNull() ?: 0.0
+            val computedMargin = if (isolatedMargin > 0.0) isolatedMargin
+            else kotlin.math.abs(amt * entry) / max(1, lev)
+            val side = if (amt > 0) SignalSide.LONG else SignalSide.SHORT
+            positions.add(
+                FuturesPosition(
+                    id = "LIVE_${symbol}_${side.name}",
+                    symbol = symbol,
+                    side = side,
+                    entryPrice = entry,
+                    markPrice = mark,
+                    quantity = kotlin.math.abs(amt),
+                    marginUsdt = computedMargin,
+                    leverage = lev,
+                    tpDollars = tpDollarsDefault,
+                    slDollars = slDollarsDefault,
+                    unrealizedPnl = pnl,
+                    openedAtMs = p.optLong("updateTime", System.currentTimeMillis()),
+                    isLiveApi = true,
+                    entryReason = "BINANCE"
+                )
+            )
+        }
+
+        val ordersBody = signedRequest(creds, "GET", "$base/fapi/v1/openOrders", emptyList())
+        val ordArr = JSONArray(ordersBody)
+        val orders = ArrayList<PendingOrder>(ordArr.length())
+        for (i in 0 until ordArr.length()) {
+            val o = ordArr.getJSONObject(i)
+            val sideStr = o.optString("side")
+            orders.add(
+                PendingOrder(
+                    orderId = o.optLong("orderId").toString(),
+                    symbol = o.optString("symbol"),
+                    side = if (sideStr == "BUY") SignalSide.LONG else SignalSide.SHORT,
+                    type = o.optString("type", "LIMIT"),
+                    price = o.optString("price").toDoubleOrNull() ?: 0.0,
+                    quantity = o.optString("origQty").toDoubleOrNull() ?: 0.0,
+                    status = o.optString("status", "NEW"),
+                    createdAtMs = o.optLong("time", System.currentTimeMillis()),
+                    isLiveApi = true
+                )
+            )
+        }
+
+        AccountSyncResult(
+            wallet = WalletSnapshot(
+                availableUsdt = avail,
+                marginUsedUsdt = initialMargin,
+                totalFuturesBalanceUsdt = totalMargin,
+                totalUnrealizedPnl = unrealPnl
+            ),
+            positions = positions,
+            openOrders = orders
+        )
+    }
+
+    suspend fun setLeverage(creds: BinanceCredentials, symbol: String, leverage: Int) =
+        withContext(Dispatchers.IO) {
+            syncServerTimeIfNeeded(creds)
+            signedRequest(
+                creds = creds,
+                method = "POST",
+                url = "${baseUrl(creds)}/fapi/v1/leverage",
+                params = listOf("symbol" to symbol, "leverage" to leverage.toString())
+            )
+        }
+
+    suspend fun placeMarketOrder(
+        creds: BinanceCredentials,
+        symbol: String,
+        side: SignalSide,
+        marginUsdt: Double,
+        leverage: Int,
+        markPrice: Double
+    ): OrderExecutionResult = withContext(Dispatchers.IO) {
+        try {
+            syncServerTimeIfNeeded(creds)
+            if (markPrice <= 0.0) {
+                return@withContext OrderExecutionResult(false, errorMessage = "Invalid mark price")
+            }
+            setLeverage(creds, symbol, leverage)
+            val rawQty = (marginUsdt * leverage) / markPrice
+            val meta = cachedMeta[symbol]
+            val formattedQty = formatQuantity(rawQty, meta)
+            if (formattedQty.toDoubleOrNull() == null || formattedQty.toDouble() <= 0.0) {
+                return@withContext OrderExecutionResult(false, errorMessage = "Qty below min step for $symbol")
+            }
+            val apiSide = if (side == SignalSide.LONG) "BUY" else "SELL"
+            val resp = signedRequest(
+                creds = creds,
+                method = "POST",
+                url = "${baseUrl(creds)}/fapi/v1/order",
+                params = listOf(
+                    "symbol" to symbol,
+                    "side" to apiSide,
+                    "type" to "MARKET",
+                    "quantity" to formattedQty,
+                    "newOrderRespType" to "RESULT"
+                )
+            )
+            val obj = JSONObject(resp)
+            OrderExecutionResult(
+                success = true,
+                orderId = obj.optLong("orderId").toString(),
+                avgPrice = obj.optString("avgPrice").toDoubleOrNull()?.takeIf { it > 0 } ?: markPrice,
+                executedQty = obj.optString("executedQty").toDoubleOrNull() ?: formattedQty.toDouble()
+            )
+        } catch (e: Exception) {
+            OrderExecutionResult(false, errorMessage = e.message ?: "Order failed")
+        }
+    }
+
+    suspend fun closePositionMarket(
+        creds: BinanceCredentials,
+        position: FuturesPosition
+    ): OrderExecutionResult = withContext(Dispatchers.IO) {
+        try {
+            syncServerTimeIfNeeded(creds)
+            val closeSide = if (position.side == SignalSide.LONG) "SELL" else "BUY"
+            val meta = cachedMeta[position.symbol]
+            val formattedQty = formatQuantity(position.quantity, meta)
+            val resp = signedRequest(
+                creds = creds,
+                method = "POST",
+                url = "${baseUrl(creds)}/fapi/v1/order",
+                params = listOf(
+                    "symbol" to position.symbol,
+                    "side" to closeSide,
+                    "type" to "MARKET",
+                    "quantity" to formattedQty,
+                    "reduceOnly" to "true",
+                    "newOrderRespType" to "RESULT"
+                )
+            )
+            val obj = JSONObject(resp)
+            OrderExecutionResult(
+                success = true,
+                orderId = obj.optLong("orderId").toString(),
+                avgPrice = obj.optString("avgPrice").toDoubleOrNull()?.takeIf { it > 0 } ?: position.markPrice,
+                executedQty = obj.optString("executedQty").toDoubleOrNull() ?: position.quantity
+            )
+        } catch (e: Exception) {
+            OrderExecutionResult(false, errorMessage = e.message ?: "Close failed")
+        }
+    }
+
+    suspend fun cancelAllOpenOrdersForSymbol(
+        creds: BinanceCredentials,
+        symbol: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            syncServerTimeIfNeeded(creds)
+            signedRequest(
+                creds = creds,
+                method = "DELETE",
+                url = "${baseUrl(creds)}/fapi/v1/allOpenOrders",
+                params = listOf("symbol" to symbol)
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    suspend fun cancelSingleOrder(
+        creds: BinanceCredentials,
+        symbol: String,
+        orderId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        try {
+            syncServerTimeIfNeeded(creds)
+            signedRequest(
+                creds = creds,
+                method = "DELETE",
+                url = "${baseUrl(creds)}/fapi/v1/order",
+                params = listOf("symbol" to symbol, "orderId" to orderId)
+            )
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun signedRequest(
+        creds: BinanceCredentials,
+        method: String,
+        url: String,
+        params: List<Pair<String, String>>
+    ): String {
+        val allParams = params + listOf(
+            "recvWindow" to "5000",
+            "timestamp" to signedTimestamp().toString()
+        )
+        val query = allParams.joinToString("&") { (k, v) ->
+            "${URLEncoder.encode(k, "UTF-8")}=${URLEncoder.encode(v, "UTF-8")}"
+        }
+        val signature = hmacSha256Hex(query, creds.apiSecret)
+        val fullQuery = "$query&signature=$signature"
+
+        val builder = Request.Builder()
+            .header("X-MBX-APIKEY", creds.apiKey)
+            .header("Accept", "application/json")
+
+        when (method) {
+            "GET" -> builder.url("$url?$fullQuery").get()
+            "DELETE" -> builder.url("$url?$fullQuery").delete()
+            "POST" -> builder.url("$url?$fullQuery").post("".toRequestBody(null))
+            else -> builder.url("$url?$fullQuery").method(method, FormBody.Builder().build())
+        }
+
+        client.newCall(builder.build()).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val msg = try {
+                    JSONObject(body).optString("msg", "HTTP ${resp.code}")
+                } catch (_: Exception) {
+                    "HTTP ${resp.code}"
+                }
+                throw IllegalStateException(msg)
+            }
+            return body
+        }
+    }
+
+    private fun getString(url: String): String {
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "RajonRSBot/1.0")
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            return body
+        }
+    }
+
+    private fun hmacSha256Hex(data: String, secret: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(StandardCharsets.UTF_8), "HmacSHA256"))
+        val bytes = mac.doFinal(data.toByteArray(StandardCharsets.UTF_8))
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            sb.append(String.format("%02x", b))
+        }
+        return sb.toString()
+    }
+
+    private fun formatQuantity(rawQty: Double, meta: SymbolMeta?): String {
+        if (rawQty <= 0.0) return "0"
+        val step = meta?.stepSize ?: 0.001
+        val precision = if (step >= 1.0) 0 else max(0, (-floor(log10(step))).toInt())
+        val stepped = floor(rawQty / step) * step
+        return BigDecimal.valueOf(stepped)
+            .setScale(precision, RoundingMode.DOWN)
+            .stripTrailingZeros()
+            .toPlainString()
+    }
+
+    companion object {
+        private const val BINANCE_FAPI_URL = "https://fapi.binance.com"
+        private const val BINANCE_TESTNET_URL = "https://testnet.binancefuture.com"
+        private const val BYBIT_PUBLIC_URL = "https://api.bybit.com"
+        private const val BINANCE_VISION_URL = "https://data-api.binance.vision"
+    }
+}

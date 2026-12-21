@@ -1,0 +1,6 @@
+{
+  "name": "Rajon RS AI Auto Bot",
+  "description": "Compact Binance Futures auto-trading scanner and live position terminal with RSI sparklines, MACD, EMA trend, volume filters, and local encrypted API key storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

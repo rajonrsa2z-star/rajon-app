@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Rajon RS Bot</string>
+    <string name="brand_title">Rajon RS AI Auto Bot</string>
+    <string name="tab_scan">SCAN</string>
+    <string name="tab_positions">POS</string>
+    <string name="tab_settings">SET</string>
+    <string name="search_hint">Search token (e.g. BT, ET, SO)…</string>
+    <string name="auto_on">AUTO ON</string>
+    <string name="auto_off">AUTO OFF</string>
+    <string name="close_btn">CLOSE</string>
+    <string name="close_all_btn">CLOSE ALL</string>
+    <string name="save_keys">SAVE KEYS</string>
+    <string name="clear_keys">CLEAR</string>
+    <string name="test_conn">TEST</string>
+    <string name="api_security_note">Encrypted locally on this device only (Android Keystore AES-256). Enable Futures permission only — never enable Withdrawals.</string>
+    <string name="logo_cd">Rajon RS AI Auto Bot round logo</string>
+    <string name="whatsapp_button">WhatsApp</string>
+    <string name="whatsapp_cd">Open WhatsApp chat</string>
+</resources>
