@@ -13,6 +13,7 @@ jobs:
           java-version: 17
       - name: Build APK
         run: |
+          base64 -d debug.keystore.base64 > debug.keystore
           chmod +x gradlew
           ./gradlew assembleDebug
       - uses: actions/upload-artifact@v4
