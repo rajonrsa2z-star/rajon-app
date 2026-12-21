@@ -134,6 +134,10 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
         paperPositions = java.util.concurrent.CopyOnWriteArrayList(try { stateStore.loadPaperPositions() } catch (_: Exception) { emptyList() })
         paperOrders = java.util.concurrent.CopyOnWriteArrayList(try { stateStore.loadPaperOrders() } catch (_: Exception) { emptyList() })
         closedTrades = java.util.concurrent.CopyOnWriteArrayList(try { stateStore.loadClosedTrades() } catch (_: Exception) { emptyList() })
+        try {
+            failedOrderCooldownUntil.putAll(stateStore.loadBlockedSymbols())
+        } catch (_: Exception) {
+        }
 
         val savedCreds = try { credsStore.load() } catch (_: Exception) { null }
         val mode = when {
@@ -545,7 +549,7 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
                     it.strength >= settings.minStrengthToTrade &&
                     !openSymbols.contains(it.symbol) &&
                     !inFlightOrderSymbols.contains(it.symbol) &&
-                    (failedOrderCooldownUntil[it.symbol] ?: 0L) <= nowMs
+                    !isSymbolBlocked(it.symbol, nowMs)
             }
             .sortedByDescending { it.strength }
 
@@ -725,7 +729,14 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
         if (creds?.isValid == true) {
             val isAuto = reason.startsWith("AUTO")
             val nowMs = System.currentTimeMillis()
-            if (isAuto && (failedOrderCooldownUntil[symbol] ?: 0L) > nowMs) return
+            val blockedUntil = getBlockedUntil(symbol, nowMs)
+            if (blockedUntil > nowMs) {
+                if (!isAuto) {
+                    val secsLeft = ((blockedUntil - nowMs) + 999L) / 1000L
+                    setBanner("$symbol blocked for ${secsLeft}s after failed order", isAlert = true)
+                }
+                return
+            }
             if (!inFlightOrderSymbols.add(symbol)) return
             viewModelScope.launch {
                 try {
@@ -738,7 +749,7 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
                         markPrice = markPrice
                     )
                     if (res.success) {
-                        failedOrderCooldownUntil.remove(symbol)
+                        clearSymbolBlock(symbol)
                         addLog(
                             side.name,
                             "LIVE $symbol ${settings.leverage}x @ ${Formatters.formatPrice(res.avgPrice)} ($reason)",
@@ -748,14 +759,13 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
                         syncLiveAccountSilently()
                     } else {
                         val failAt = System.currentTimeMillis()
-                        val wasAlreadyCooling = (failedOrderCooldownUntil[symbol] ?: 0L) > failAt
-                        failedOrderCooldownUntil[symbol] = failAt + ORDER_FAILURE_COOLDOWN_MS
-                        if (!wasAlreadyCooling) {
+                        val shouldLog = blockSymbolForCooldown(symbol, failAt)
+                        if (shouldLog) {
                             val tag = if (res.skipped) "SKIP" else "ERR"
                             val msg = if (res.skipped) {
-                                "${res.errorMessage} (paused 5m)"
+                                "${res.errorMessage} (blocked 5m)"
                             } else {
-                                "Order failed $symbol: ${res.errorMessage} (paused 5m)"
+                                "Order failed $symbol: ${res.errorMessage} (blocked 5m)"
                             }
                             addLog(tag, msg, "WARN")
                         }
@@ -1323,6 +1333,42 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
         logs.add(0, entry)
         if (logs.size > 40) logs = java.util.concurrent.CopyOnWriteArrayList(logs.take(40))
         _uiState.update { it.copy(logs = logs.toList()) }
+    }
+
+    private fun getBlockedUntil(symbol: String, nowMs: Long = System.currentTimeMillis()): Long {
+        val until = failedOrderCooldownUntil[symbol] ?: 0L
+        if (until <= nowMs && until != 0L) {
+            synchronized(failedOrderCooldownUntil) {
+                if ((failedOrderCooldownUntil[symbol] ?: 0L) <= nowMs) {
+                    failedOrderCooldownUntil.remove(symbol)
+                    stateStore.saveBlockedSymbols(failedOrderCooldownUntil, nowMs)
+                }
+            }
+            return 0L
+        }
+        return until
+    }
+
+    private fun isSymbolBlocked(symbol: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return getBlockedUntil(symbol, nowMs) > nowMs
+    }
+
+    private fun blockSymbolForCooldown(symbol: String, failAtMs: Long): Boolean {
+        synchronized(failedOrderCooldownUntil) {
+            val prevUntil = failedOrderCooldownUntil[symbol] ?: 0L
+            val wasAlreadyBlocked = prevUntil > failAtMs
+            failedOrderCooldownUntil[symbol] = failAtMs + ORDER_FAILURE_COOLDOWN_MS
+            stateStore.saveBlockedSymbols(failedOrderCooldownUntil, failAtMs)
+            return !wasAlreadyBlocked
+        }
+    }
+
+    private fun clearSymbolBlock(symbol: String) {
+        synchronized(failedOrderCooldownUntil) {
+            if (failedOrderCooldownUntil.remove(symbol) != null) {
+                stateStore.saveBlockedSymbols(failedOrderCooldownUntil)
+            }
+        }
     }
 
     private fun isExcludedStablecoin(symbol: String, baseAsset: String = symbol.removeSuffix("USDT")): Boolean {

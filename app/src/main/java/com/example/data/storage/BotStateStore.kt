@@ -203,6 +203,35 @@ class BotStateStore(context: Context) {
         prefs.edit().putString(KEY_CLOSED_TRADES, arr.toString()).apply()
     }
 
+    fun loadBlockedSymbols(nowMs: Long = System.currentTimeMillis()): Map<String, Long> {
+        val raw = prefs.getString(KEY_BLOCKED_SYMBOLS, null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            val result = HashMap<String, Long>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val sym = keys.next()
+                val until = obj.optLong(sym, 0L)
+                if (until > nowMs) {
+                    result[sym] = until
+                }
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveBlockedSymbols(map: Map<String, Long>, nowMs: Long = System.currentTimeMillis()) {
+        val obj = JSONObject()
+        for ((sym, until) in map) {
+            if (until > nowMs) {
+                obj.put(sym, until)
+            }
+        }
+        prefs.edit().putString(KEY_BLOCKED_SYMBOLS, obj.toString()).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "rajon_bot_state"
         private const val KEY_TRADE_AMOUNT = "trade_amount_usd"
@@ -218,5 +247,6 @@ class BotStateStore(context: Context) {
         private const val KEY_PAPER_POSITIONS = "paper_positions_json"
         private const val KEY_PAPER_ORDERS = "paper_orders_json"
         private const val KEY_CLOSED_TRADES = "closed_trades_json"
+        private const val KEY_BLOCKED_SYMBOLS = "blocked_symbols_json"
     }
 }

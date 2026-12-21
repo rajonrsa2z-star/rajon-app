@@ -65,8 +65,27 @@ data class SymbolMeta(
     val minNotional: Double = 0.0,
     val stepSizeStr: String = "0.001",
     val tickSizeStr: String = "0.01",
-    val hasExchangeFilters: Boolean = false
-)
+    val hasExchangeFilters: Boolean = false,
+    val marketStepSizeStr: String = "",
+    val marketMinQty: Double = 0.0
+) {
+    /**
+     * Stricter (larger) step size between LOT_SIZE and MARKET_LOT_SIZE so MARKET orders never exceed asset precision.
+     */
+    val effectiveStepSizeStr: String
+        get() {
+            val lot = stepSizeStr.toBigDecimalOrNull()?.takeIf { it > java.math.BigDecimal.ZERO }
+            val mkt = marketStepSizeStr.toBigDecimalOrNull()?.takeIf { it > java.math.BigDecimal.ZERO }
+            return when {
+                lot != null && mkt != null -> if (mkt > lot) marketStepSizeStr else stepSizeStr
+                mkt != null -> marketStepSizeStr
+                else -> stepSizeStr
+            }
+        }
+
+    val effectiveMinQty: Double
+        get() = maxOf(minQty, marketMinQty)
+}
 
 @Immutable
 data class TokenTicker(
