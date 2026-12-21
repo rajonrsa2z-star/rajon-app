@@ -1,6 +1,7 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -36,7 +37,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,6 +87,8 @@ fun TerminalHeader(
     autoTradeEnabled: Boolean,
     feedSource: FeedSource,
     isFeedOffline: Boolean,
+    priceUpdateTick: Long = 0L,
+    isPriceFeedLive: Boolean = false,
     tradingMode: TradingMode,
     wallet: WalletSnapshot,
     openPositionsCount: Int,
@@ -103,6 +111,26 @@ fun TerminalHeader(
             repeatMode = RepeatMode.Reverse
         ),
         label = "panic_alpha"
+    )
+
+    // Blink brightly every time a fresh live price update arrives
+    var blinkActive by remember { mutableStateOf(false) }
+    LaunchedEffect(priceUpdateTick) {
+        if (priceUpdateTick > 0L) {
+            blinkActive = true
+            delay(280L)
+            blinkActive = false
+        }
+    }
+    val liveDotColor by animateColorAsState(
+        targetValue = when {
+            !isPriceFeedLive && isFeedOffline -> ShortMid
+            blinkActive -> Color(0xFF00E676)
+            isPriceFeedLive -> LongMid.copy(alpha = 0.72f)
+            else -> TextMuted
+        },
+        animationSpec = tween(durationMillis = 160),
+        label = "live_blink_dot"
     )
 
     Column(
@@ -350,39 +378,42 @@ fun TerminalHeader(
                 modifier = Modifier.weight(0.95f)
             )
 
+            val showLivePill = isPriceFeedLive || (feedSource != FeedSource.NONE && !isFeedOffline)
+            val pillBorder = when {
+                showLivePill && blinkActive -> Color(0xFF00E676)
+                showLivePill -> LongMid.copy(alpha = 0.55f)
+                else -> ShortMid.copy(alpha = 0.65f)
+            }
+            val pillBg = when {
+                showLivePill && blinkActive -> LongDeep.copy(alpha = 0.65f)
+                showLivePill -> LongDeep.copy(alpha = 0.25f)
+                else -> ShortDeep.copy(alpha = 0.28f)
+            }
             Row(
                 modifier = Modifier
                     .wrapContentWidth()
                     .testTag("refresh_scanner_button")
                     .clip(RoundedCornerShape(4.dp))
-                    .background(SurfaceElevated)
-                    .border(0.5.dp, BorderHairline, RoundedCornerShape(4.dp))
+                    .background(pillBg)
+                    .border(0.7.dp, pillBorder, RoundedCornerShape(4.dp))
                     .clickable { onManualRefresh() }
-                    .padding(horizontal = 5.dp, vertical = 3.dp),
+                    .padding(horizontal = 6.dp, vertical = 3.5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                if (isScanning) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(9.dp),
-                        color = GoldPrimary,
-                        strokeWidth = 1.4.dp
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = "Refresh scanner now",
-                        tint = GoldPrimary,
-                        modifier = Modifier.size(10.dp)
-                    )
-                }
+                Box(
+                    modifier = Modifier
+                        .size(5.5.dp)
+                        .clip(CircleShape)
+                        .background(liveDotColor)
+                )
                 Text(
-                    text = "${countdownSec}s",
+                    text = if (showLivePill) "LIVE" else "OFF",
                     fontFamily = JetBrainsMonoFamily,
-                    fontSize = 8.5.sp,
+                    fontSize = 8.sp,
                     lineHeight = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = TextSecondary,
+                    color = if (showLivePill && blinkActive) Color.White else if (showLivePill) Color(0xFF4ADE80) else ShortMid,
                     maxLines = 1,
                     softWrap = false
                 )

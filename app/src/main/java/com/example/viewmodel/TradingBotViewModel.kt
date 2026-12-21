@@ -57,6 +57,8 @@ data class BotUiState(
     val isScanning: Boolean = false,
     val isPanicRunning: Boolean = false,
     val feedSource: FeedSource = FeedSource.NONE,
+    val isPriceFeedLive: Boolean = false,
+    val priceUpdateTick: Long = 0L,
     val tradingMode: TradingMode = TradingMode.PAPER,
     val totalMarketCount: Int = 0,
     val analyzedCount: Int = 0,
@@ -115,6 +117,13 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
     private var batchJobToken = 0L
     @Volatile
     private var isFetchingPrices = false
+    @Volatile
+    private var lastPriceErrorLogMs = 0L
+    @Volatile
+    private var lastMissingPriceLogMs = 0L
+    @Volatile
+    private var wasPriceFeedFailing = false
+    private val positionLock = Any()
 
     init {
         val savedSettings = try { stateStore.loadSettings() } catch (_: Exception) { BotSettings() }
@@ -200,32 +209,114 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
     private fun startLivePriceLoop() {
         viewModelScope.launch {
             while (isActive) {
-                delay(2000L)
-                if (isFetchingPrices) continue
-                isFetchingPrices = true
-                try {
-                    val snapshot = api.fetchAllMarketTickers()
-                    synchronized(tickerMap) {
-                        var maxVol = 1.0
-                        for (t in snapshot.tickers) {
-                            tickerMap[t.symbol] = t
-                            if (t.quoteVolume24h > maxVol) maxVol = t.quoteVolume24h
+                if (!isFetchingPrices) {
+                    isFetchingPrices = true
+                    try {
+                        val openSymbols = collectAllOpenPositionSymbols()
+                        val res = api.fetchLiveTickerPrices(openSymbols)
+                        val nowMs = System.currentTimeMillis()
+
+                        // Merge every returned price into tickerMap in-place (preserves 24h change & volume)
+                        synchronized(tickerMap) {
+                            for ((sym, price) in res.allPrices) {
+                                val existing = tickerMap[sym]
+                                if (existing != null) {
+                                    tickerMap[sym] = existing.copy(lastPrice = price, updatedAtMs = nowMs)
+                                } else if (sym in res.targetPrices) {
+                                    tickerMap[sym] = TokenTicker(
+                                        symbol = sym,
+                                        baseAsset = sym.removeSuffix("USDT"),
+                                        lastPrice = price,
+                                        priceChangePercent = 0.0,
+                                        quoteVolume24h = 0.0,
+                                        high24h = price,
+                                        low24h = price,
+                                        updatedAtMs = nowMs
+                                    )
+                                }
+                            }
                         }
-                        maxQuoteVolume = maxVol
+
+                        // Directly update MARK price & PnL for ALL open positions from this fresh 1s fetch
+                        applyPricesToOpenPositions(res.targetPrices)
+
+                        if (wasPriceFeedFailing) {
+                            wasPriceFeedFailing = false
+                            addLog("PRICE", "Live price feed reconnected (${res.source.shortTag})", "LONG")
+                        }
+
+                        // If any open position symbol was missing from the live price response, log it loudly
+                        if (res.missingSymbols.isNotEmpty() && nowMs - lastMissingPriceLogMs >= 6_000L) {
+                            lastMissingPriceLogMs = nowMs
+                            addLog(
+                                "PRICE",
+                                "Missing live price for: ${res.missingSymbols.joinToString(", ")}",
+                                "WARN"
+                            )
+                        }
+
+                        _uiState.update {
+                            it.copy(
+                                feedSource = res.source,
+                                isPriceFeedLive = true,
+                                priceUpdateTick = it.priceUpdateTick + 1L,
+                                marketError = null
+                            )
+                        }
+                        refreshLiveMetricsPerSecond(nowMs)
+                    } catch (e: Exception) {
+                        val nowMs = System.currentTimeMillis()
+                        val errMsg = e.message ?: "network error"
+                        _uiState.update {
+                            it.copy(
+                                feedSource = FeedSource.NONE,
+                                isPriceFeedLive = false,
+                                marketError = "Price feed error: $errMsg"
+                            )
+                        }
+                        if (!wasPriceFeedFailing || nowMs - lastPriceErrorLogMs >= 5_000L) {
+                            wasPriceFeedFailing = true
+                            lastPriceErrorLogMs = nowMs
+                            addLog("PRICE", "Price fetch failed: $errMsg", "WARN")
+                        }
+                    } finally {
+                        isFetchingPrices = false
                     }
-                    _uiState.update {
-                        it.copy(
-                            feedSource = snapshot.source,
-                            totalMarketCount = tickerMap.size,
-                            marketError = null
-                        )
-                    }
-                    refreshLiveMetricsPerSecond(System.currentTimeMillis())
-                } catch (_: Exception) {
-                    _uiState.update { it.copy(feedSource = FeedSource.NONE) }
-                } finally {
-                    isFetchingPrices = false
                 }
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun collectAllOpenPositionSymbols(): Set<String> {
+        val set = LinkedHashSet<String>()
+        synchronized(positionLock) {
+            paperPositions.forEach { set.add(it.symbol) }
+            livePositions.forEach { set.add(it.symbol) }
+        }
+        _uiState.value.positions.forEach { set.add(it.symbol) }
+        return set
+    }
+
+    private fun applyPricesToOpenPositions(latestPrices: Map<String, Double>) {
+        if (latestPrices.isEmpty()) return
+        synchronized(positionLock) {
+            if (livePositions.isNotEmpty()) {
+                livePositions = livePositions.map { pos ->
+                    val fresh = latestPrices[pos.symbol]
+                    if (fresh != null && fresh > 0.0) {
+                        pos.copy(markPrice = fresh, unrealizedPnl = computePositionPnl(pos, fresh))
+                    } else pos
+                }
+            }
+            if (paperPositions.isNotEmpty()) {
+                val updated = paperPositions.map { pos ->
+                    val fresh = latestPrices[pos.symbol]
+                    if (fresh != null && fresh > 0.0) {
+                        pos.copy(markPrice = fresh, unrealizedPnl = computePositionPnl(pos, fresh))
+                    } else pos
+                }
+                paperPositions = java.util.concurrent.CopyOnWriteArrayList(updated)
             }
         }
     }
@@ -233,13 +324,15 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
     private fun refreshLiveMetricsPerSecond(nowMs: Long) {
         val creds = credsStore.load()
         if (creds?.isValid == true && liveWallet != null) {
-            // Recompute live mark PnL smoothly between 3s REST account syncs using public tickers
-            val updatedLivePos = livePositions.map { pos ->
-                val livePrice = tickerMap[pos.symbol]?.lastPrice ?: pos.markPrice
-                val pnl = computePositionPnl(pos, livePrice)
-                pos.copy(markPrice = livePrice, unrealizedPnl = pnl)
+            val updatedLivePos = synchronized(positionLock) {
+                val mapped = livePositions.map { pos ->
+                    val livePrice = tickerMap[pos.symbol]?.lastPrice?.takeIf { it > 0.0 } ?: pos.markPrice
+                    val pnl = computePositionPnl(pos, livePrice)
+                    pos.copy(markPrice = livePrice, unrealizedPnl = pnl)
+                }
+                livePositions = mapped
+                mapped
             }
-            livePositions = updatedLivePos
             val totalUnreal = updatedLivePos.sumOf { it.unrealizedPnl }
             val w = liveWallet!!
             val adjustedTotal = (w.totalFuturesBalanceUsdt - w.totalUnrealizedPnl) + totalUnreal
@@ -260,14 +353,21 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         // Paper mode 1s tick
-        if (paperPositions.isNotEmpty()) {
-            val updated = paperPositions.map { pos ->
-                val livePrice = tickerMap[pos.symbol]?.lastPrice ?: pos.markPrice
-                val pnl = computePositionPnl(pos, livePrice)
-                pos.copy(markPrice = livePrice, unrealizedPnl = pnl)
+        val updatedPaper = synchronized(positionLock) {
+            if (paperPositions.isNotEmpty()) {
+                val mapped = paperPositions.map { pos ->
+                    val livePrice = tickerMap[pos.symbol]?.lastPrice?.takeIf { it > 0.0 } ?: pos.markPrice
+                    val pnl = computePositionPnl(pos, livePrice)
+                    pos.copy(markPrice = livePrice, unrealizedPnl = pnl)
+                }
+                paperPositions = java.util.concurrent.CopyOnWriteArrayList(mapped)
+                mapped
+            } else {
+                emptyList()
             }
-            paperPositions = java.util.concurrent.CopyOnWriteArrayList(updated)
-            checkTpSlAutoClose(updated, isLive = false)
+        }
+        if (updatedPaper.isNotEmpty()) {
+            checkTpSlAutoClose(updatedPaper, isLive = false)
         }
 
         val paperWallet = computePaperWallet()

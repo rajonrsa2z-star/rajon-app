@@ -127,6 +127,8 @@ private fun RajonRsBotApp() {
             autoTradeEnabled = state.settings.autoTradeEnabled,
             feedSource = state.feedSource,
             isFeedOffline = state.marketError != null || state.feedSource == com.example.data.model.FeedSource.NONE,
+            priceUpdateTick = state.priceUpdateTick,
+            isPriceFeedLive = state.isPriceFeedLive,
             tradingMode = state.tradingMode,
             wallet = state.wallet,
             openPositionsCount = state.positions.size,

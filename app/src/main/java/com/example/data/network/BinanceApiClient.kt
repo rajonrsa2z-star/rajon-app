@@ -49,6 +49,13 @@ data class OrderExecutionResult(
     val errorMessage: String? = null
 )
 
+data class LivePricesResult(
+    val targetPrices: Map<String, Double>,
+    val allPrices: Map<String, Double>,
+    val source: FeedSource,
+    val missingSymbols: List<String>
+)
+
 /**
  * Handles all public market data (with automatic VPN-free fallback chain)
  * and HMAC-SHA256 signed Binance USDT-M Futures private API requests.
@@ -60,6 +67,14 @@ class BinanceApiClient {
         .readTimeout(9, TimeUnit.SECONDS)
         .writeTimeout(9, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
+        .build()
+
+    // Fast client for 1-second live price polling so blocked mirrors fail over quickly
+    private val priceClient: OkHttpClient = client.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .writeTimeout(4, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     @Volatile
@@ -209,6 +224,134 @@ class BinanceApiClient {
             throw e
         }
     }
+
+    /**
+     * Lightweight 1-second live price fetch for ALL open-position symbols (no API key needed).
+     * 1) Binance Futures public /fapi/v1/ticker/price (tiny JSON, returns all futures pairs)
+     * 2) Binance Vision public /api/v3/ticker/price (fallback for missing symbols or if FAPI blocked)
+     * 3) Bybit public linear ticker (per-symbol fallback for any still-missing futures pair)
+     * Throws a descriptive Exception only if no live prices could be retrieved at all.
+     */
+    suspend fun fetchLiveTickerPrices(targetSymbols: Collection<String>): LivePricesResult =
+        withContext(Dispatchers.IO) {
+            val targets = targetSymbols
+                .map { it.uppercase().filter { ch -> ch.isLetterOrDigit() } }
+                .filter { it.isNotEmpty() }
+                .toSet()
+
+            val allPrices = HashMap<String, Double>()
+            val targetPrices = HashMap<String, Double>()
+            val errors = ArrayList<String>(3)
+            var usedSource = FeedSource.NONE
+
+            // 1. Official Binance Futures lightweight public ticker price endpoint (no API key needed)
+            try {
+                val body = getPriceString("$BINANCE_FAPI_URL/fapi/v1/ticker/price")
+                val arr = JSONArray(body)
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val sym = obj.optString("symbol")
+                    if (!sym.endsWith("USDT")) continue
+                    val price = obj.optString("price").toDoubleOrNull() ?: continue
+                    if (price <= 0.0) continue
+                    allPrices[sym] = price
+                    if (sym in targets) {
+                        targetPrices[sym] = price
+                    }
+                }
+                if (allPrices.isNotEmpty()) {
+                    usedSource = FeedSource.BINANCE_FUTURES
+                    activeSource = FeedSource.BINANCE_FUTURES
+                }
+            } catch (e: Exception) {
+                errors.add("FAPI:${e.message?.take(36) ?: "err"}")
+            }
+
+            // 2. Fallback: Binance Vision public ticker price endpoint (for missing targets or if FAPI failed)
+            val missingAfterFapi = targets.filterNot { targetPrices.containsKey(it) }
+            if (allPrices.isEmpty() || missingAfterFapi.isNotEmpty()) {
+                try {
+                    if (allPrices.isNotEmpty() && missingAfterFapi.size <= 3) {
+                        for (sym in missingAfterFapi) {
+                            try {
+                                val body = getPriceString("$BINANCE_VISION_URL/api/v3/ticker/price?symbol=$sym")
+                                val obj = JSONObject(body)
+                                val price = obj.optString("price").toDoubleOrNull() ?: continue
+                                if (price > 0.0) {
+                                    allPrices.putIfAbsent(sym, price)
+                                    targetPrices[sym] = price
+                                    if (usedSource == FeedSource.NONE) usedSource = FeedSource.BINANCE_VISION
+                                }
+                            } catch (_: Exception) {
+                                // Try Bybit below for this symbol
+                            }
+                        }
+                    } else {
+                        val body = getPriceString("$BINANCE_VISION_URL/api/v3/ticker/price")
+                        val arr = JSONArray(body)
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            val sym = obj.optString("symbol")
+                            if (!sym.endsWith("USDT")) continue
+                            val price = obj.optString("price").toDoubleOrNull() ?: continue
+                            if (price <= 0.0) continue
+                            if (!allPrices.containsKey(sym)) {
+                                allPrices[sym] = price
+                            }
+                            if (sym in targets && !targetPrices.containsKey(sym)) {
+                                targetPrices[sym] = price
+                            }
+                        }
+                        if (usedSource == FeedSource.NONE && allPrices.isNotEmpty()) {
+                            usedSource = FeedSource.BINANCE_VISION
+                            activeSource = FeedSource.BINANCE_VISION
+                        }
+                    }
+                } catch (e: Exception) {
+                    errors.add("Vision:${e.message?.take(36) ?: "err"}")
+                }
+            }
+
+            // 3. Fallback: Bybit public linear ticker for any still-missing open-position symbols
+            val missingAfterVision = targets.filterNot { targetPrices.containsKey(it) }
+            if (missingAfterVision.isNotEmpty()) {
+                var bybitErr: String? = null
+                for (sym in missingAfterVision) {
+                    try {
+                        val body = getPriceString("$BYBIT_PUBLIC_URL/v5/market/tickers?category=linear&symbol=$sym")
+                        val list = JSONObject(body).getJSONObject("result").getJSONArray("list")
+                        if (list.length() > 0) {
+                            val price = list.getJSONObject(0).optString("lastPrice").toDoubleOrNull()
+                            if (price != null && price > 0.0) {
+                                allPrices.putIfAbsent(sym, price)
+                                targetPrices[sym] = price
+                                if (usedSource == FeedSource.NONE) usedSource = FeedSource.BYBIT_PERP
+                            }
+                        }
+                    } catch (e: Exception) {
+                        bybitErr = e.message?.take(36) ?: "err"
+                    }
+                }
+                if (bybitErr != null) {
+                    errors.add("Bybit:$bybitErr")
+                }
+            }
+
+            // If we have NO open positions and no prices, or if open positions exist and NONE updated -> fail loudly
+            val finalMissing = targets.filterNot { targetPrices.containsKey(it) }
+            if (allPrices.isEmpty() || (targets.isNotEmpty() && targetPrices.isEmpty())) {
+                activeSource = FeedSource.NONE
+                val reason = if (errors.isNotEmpty()) errors.joinToString(" | ") else "No live prices returned"
+                throw IllegalStateException(reason)
+            }
+
+            LivePricesResult(
+                targetPrices = targetPrices,
+                allPrices = allPrices,
+                source = usedSource,
+                missingSymbols = finalMissing
+            )
+        }
 
     /**
      * Fetches OHLCV klines matching the active public market data feed.
@@ -592,6 +735,22 @@ class BinanceApiClient {
             .get()
             .build()
         client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("HTTP ${resp.code}")
+            }
+            return body
+        }
+    }
+
+    private fun getPriceString(url: String): String {
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", "RajonRSBot/1.0")
+            .get()
+            .build()
+        priceClient.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw IllegalStateException("HTTP ${resp.code}")
