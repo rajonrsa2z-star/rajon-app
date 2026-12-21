@@ -9,8 +9,11 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.engine.IndicatorEngine
 import com.example.data.model.Candle
+import com.example.data.model.SymbolMeta
 import com.example.data.model.Timeframe
+import com.example.data.network.BinanceApiClient
 import com.example.util.Formatters
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -52,6 +55,43 @@ class MainActivityLaunchTest {
         }
         val analysis = IndicatorEngine.analyze("BTCUSDT", Timeframe.M5, candles)
         assertNotNull(analysis)
+    }
+
+    @Test
+    fun precisionRoundingMatchesBinanceRules() {
+        val injMeta = SymbolMeta(
+            symbol = "INJUSDT",
+            baseAsset = "INJ",
+            quoteAsset = "USDT",
+            stepSize = 0.1,
+            tickSize = 0.001,
+            quantityPrecision = 1,
+            pricePrecision = 3,
+            minQty = 0.1,
+            minNotional = 5.0,
+            stepSizeStr = "0.1",
+            tickSizeStr = "0.001",
+            hasExchangeFilters = true
+        )
+        assertEquals("12.3", BinanceApiClient.formatQuantityToStepStatic(12.399, injMeta))
+        assertEquals("24.568", BinanceApiClient.formatPriceToTickStatic(24.5678, injMeta))
+
+        val trxMeta = SymbolMeta(
+            symbol = "TRXUSDT",
+            baseAsset = "TRX",
+            quoteAsset = "USDT",
+            stepSize = 1.0,
+            tickSize = 0.00001,
+            quantityPrecision = 0,
+            pricePrecision = 5,
+            minQty = 1.0,
+            minNotional = 5.0,
+            stepSizeStr = "1",
+            tickSizeStr = "0.00001",
+            hasExchangeFilters = true
+        )
+        assertEquals("1234", BinanceApiClient.formatQuantityToStepStatic(1234.987, trxMeta))
+        assertEquals("0.24568", BinanceApiClient.formatPriceToTickStatic(0.245678, trxMeta))
     }
 
     @Test

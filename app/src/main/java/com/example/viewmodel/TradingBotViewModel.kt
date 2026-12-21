@@ -124,6 +124,8 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
     @Volatile
     private var wasPriceFeedFailing = false
     private val positionLock = Any()
+    private val failedOrderCooldownUntil = ConcurrentHashMap<String, Long>()
+    private val inFlightOrderSymbols = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     init {
         val savedSettings = try { stateStore.loadSettings() } catch (_: Exception) { BotSettings() }
@@ -532,6 +534,7 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
         val currentPositions = _uiState.value.positions
         if (currentPositions.size >= settings.maxPositions) return
 
+        val nowMs = System.currentTimeMillis()
         val openSymbols = currentPositions.map { it.symbol }.toSet()
         val candidates = analysisMap.values
             .filter {
@@ -540,7 +543,9 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
                     it.signalSide != SignalSide.NEUTRAL &&
                     it.isEntryReady &&
                     it.strength >= settings.minStrengthToTrade &&
-                    !openSymbols.contains(it.symbol)
+                    !openSymbols.contains(it.symbol) &&
+                    !inFlightOrderSymbols.contains(it.symbol) &&
+                    (failedOrderCooldownUntil[it.symbol] ?: 0L) <= nowMs
             }
             .sortedByDescending { it.strength }
 
@@ -718,26 +723,46 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
 
         val creds = credsStore.load()
         if (creds?.isValid == true) {
+            val isAuto = reason.startsWith("AUTO")
+            val nowMs = System.currentTimeMillis()
+            if (isAuto && (failedOrderCooldownUntil[symbol] ?: 0L) > nowMs) return
+            if (!inFlightOrderSymbols.add(symbol)) return
             viewModelScope.launch {
-                val res = api.placeMarketOrder(
-                    creds = creds,
-                    symbol = symbol,
-                    side = side,
-                    marginUsdt = settings.tradeAmountUsd,
-                    leverage = settings.leverage,
-                    markPrice = markPrice
-                )
-                if (res.success) {
-                    addLog(
-                        side.name,
-                        "LIVE $symbol ${settings.leverage}x @ ${Formatters.formatPrice(res.avgPrice)} ($reason)",
-                        side.name
+                try {
+                    val res = api.placeMarketOrder(
+                        creds = creds,
+                        symbol = symbol,
+                        side = side,
+                        marginUsdt = settings.tradeAmountUsd,
+                        leverage = settings.leverage,
+                        markPrice = markPrice
                     )
-                    setBanner("LIVE ${side.name} $symbol filled @ ${Formatters.formatPrice(res.avgPrice)}", isAlert = false)
-                    syncLiveAccountSilently()
-                } else {
-                    addLog("ERR", "Order failed $symbol: ${res.errorMessage}", "WARN")
-                    setBanner("Order failed: ${res.errorMessage}", isAlert = true)
+                    if (res.success) {
+                        failedOrderCooldownUntil.remove(symbol)
+                        addLog(
+                            side.name,
+                            "LIVE $symbol ${settings.leverage}x @ ${Formatters.formatPrice(res.avgPrice)} ($reason)",
+                            side.name
+                        )
+                        setBanner("LIVE ${side.name} $symbol filled @ ${Formatters.formatPrice(res.avgPrice)}", isAlert = false)
+                        syncLiveAccountSilently()
+                    } else {
+                        val failAt = System.currentTimeMillis()
+                        val wasAlreadyCooling = (failedOrderCooldownUntil[symbol] ?: 0L) > failAt
+                        failedOrderCooldownUntil[symbol] = failAt + ORDER_FAILURE_COOLDOWN_MS
+                        if (!wasAlreadyCooling) {
+                            val tag = if (res.skipped) "SKIP" else "ERR"
+                            val msg = if (res.skipped) {
+                                "${res.errorMessage} (paused 5m)"
+                            } else {
+                                "Order failed $symbol: ${res.errorMessage} (paused 5m)"
+                            }
+                            addLog(tag, msg, "WARN")
+                        }
+                        setBanner(res.errorMessage ?: "Order failed for $symbol", isAlert = true)
+                    }
+                } finally {
+                    inFlightOrderSymbols.remove(symbol)
                 }
             }
             return
@@ -1309,6 +1334,7 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
     companion object {
         const val SCAN_INTERVAL_SECONDS = 20
         const val TOP_SCAN_COUNT = 150
+        const val ORDER_FAILURE_COOLDOWN_MS = 5 * 60_000L
         val EXCLUDED_STABLECOINS = setOf("USDC", "FDUSD", "TUSD", "DAI")
         val LEVERAGE_OPTIONS = listOf(10, 15, 20, 30, 50, 75)
     }

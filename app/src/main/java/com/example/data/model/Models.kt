@@ -60,7 +60,12 @@ data class SymbolMeta(
     val stepSize: Double = 0.001,
     val tickSize: Double = 0.01,
     val quantityPrecision: Int = 3,
-    val pricePrecision: Int = 4
+    val pricePrecision: Int = 4,
+    val minQty: Double = 0.0,
+    val minNotional: Double = 0.0,
+    val stepSizeStr: String = "0.001",
+    val tickSizeStr: String = "0.01",
+    val hasExchangeFilters: Boolean = false
 )
 
 @Immutable

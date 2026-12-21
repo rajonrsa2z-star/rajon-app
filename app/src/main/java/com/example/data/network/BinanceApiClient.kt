@@ -46,7 +46,8 @@ data class OrderExecutionResult(
     val orderId: String = "",
     val avgPrice: Double = 0.0,
     val executedQty: Double = 0.0,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val skipped: Boolean = false
 )
 
 data class LivePricesResult(
@@ -83,6 +84,17 @@ class BinanceApiClient {
     @Volatile
     private var cachedMeta: Map<String, SymbolMeta> = emptyMap()
 
+    // Dedicated cache for real Binance Futures exchangeInfo filters (never overwritten by Bybit/Vision fallbacks)
+    private val exchangeInfoLock = Any()
+    @Volatile
+    private var futuresFiltersLive: Map<String, SymbolMeta> = emptyMap()
+    @Volatile
+    private var futuresFiltersLiveAtMs: Long = 0L
+    @Volatile
+    private var futuresFiltersTestnet: Map<String, SymbolMeta> = emptyMap()
+    @Volatile
+    private var futuresFiltersTestnetAtMs: Long = 0L
+
     @Volatile
     private var binanceTimeOffsetMs: Long = 0L
 
@@ -103,9 +115,7 @@ class BinanceApiClient {
 
         // 1. Try official Binance Futures public endpoint first
         try {
-            val meta = if (cachedMeta.isEmpty() || activeSource != FeedSource.BINANCE_FUTURES) {
-                fetchBinanceFuturesExchangeInfo()
-            } else cachedMeta
+            val meta = getOrFetchFuturesFilters(useTestnet = false)
 
             val tickerJson = getString("$BINANCE_FAPI_URL/fapi/v1/ticker/24hr")
             val arr = JSONArray(tickerJson)
@@ -377,8 +387,42 @@ class BinanceApiClient {
         }
     }
 
-    private fun fetchBinanceFuturesExchangeInfo(): Map<String, SymbolMeta> {
-        val json = getString("$BINANCE_FAPI_URL/fapi/v1/exchangeInfo")
+    private fun getOrFetchFuturesFilters(useTestnet: Boolean, requiredSymbol: String? = null): Map<String, SymbolMeta> {
+        val now = System.currentTimeMillis()
+        val existing = if (useTestnet) futuresFiltersTestnet else futuresFiltersLive
+        val lastAt = if (useTestnet) futuresFiltersTestnetAtMs else futuresFiltersLiveAtMs
+        val isFresh = existing.isNotEmpty() && (now - lastAt) < EXCHANGE_INFO_CACHE_MS
+        if (isFresh && (requiredSymbol == null || existing.containsKey(requiredSymbol))) {
+            return existing
+        }
+        return synchronized(exchangeInfoLock) {
+            val recheckNow = System.currentTimeMillis()
+            val cur = if (useTestnet) futuresFiltersTestnet else futuresFiltersLive
+            val curAt = if (useTestnet) futuresFiltersTestnetAtMs else futuresFiltersLiveAtMs
+            val curFresh = cur.isNotEmpty() && (recheckNow - curAt) < EXCHANGE_INFO_CACHE_MS
+            if (curFresh && (requiredSymbol == null || cur.containsKey(requiredSymbol))) {
+                return@synchronized cur
+            }
+            val url = if (useTestnet) BINANCE_TESTNET_URL else BINANCE_FAPI_URL
+            val fetched = fetchBinanceFuturesExchangeInfo(url)
+            if (fetched.isNotEmpty()) {
+                if (useTestnet) {
+                    futuresFiltersTestnet = fetched
+                    futuresFiltersTestnetAtMs = recheckNow
+                } else {
+                    futuresFiltersLive = fetched
+                    futuresFiltersLiveAtMs = recheckNow
+                    cachedMeta = fetched
+                }
+                fetched
+            } else {
+                cur
+            }
+        }
+    }
+
+    private fun fetchBinanceFuturesExchangeInfo(baseUrl: String = BINANCE_FAPI_URL): Map<String, SymbolMeta> {
+        val json = getString("$baseUrl/fapi/v1/exchangeInfo")
         val symbols = JSONObject(json).getJSONArray("symbols")
         val map = HashMap<String, SymbolMeta>(symbols.length())
         for (i in 0 until symbols.length()) {
@@ -391,21 +435,48 @@ class BinanceApiClient {
 
             val sym = s.optString("symbol")
             val base = s.optString("baseAsset", sym.removeSuffix("USDT"))
-            val qtyPrec = s.optInt("quantityPrecision", 3)
+            val qtyPrec = s.optInt("quantityPrecision", 0)
             val pricePrec = s.optInt("pricePrecision", 4)
-            var stepSize = 0.001
-            var tickSize = 0.0001
+            var stepSizeStr = "1"
+            var tickSizeStr = "0.0001"
+            var minQty = 0.0
+            var minNotional = 0.0
             val filters = s.optJSONArray("filters")
             if (filters != null) {
                 for (f in 0 until filters.length()) {
                     val fo = filters.getJSONObject(f)
                     when (fo.optString("filterType")) {
-                        "LOT_SIZE" -> stepSize = fo.optString("stepSize").toDoubleOrNull() ?: stepSize
-                        "PRICE_FILTER" -> tickSize = fo.optString("tickSize").toDoubleOrNull() ?: tickSize
+                        "LOT_SIZE" -> {
+                            fo.optString("stepSize").takeIf { it.isNotBlank() }?.let { stepSizeStr = it }
+                            minQty = fo.optString("minQty").toDoubleOrNull() ?: minQty
+                        }
+                        "PRICE_FILTER" -> {
+                            fo.optString("tickSize").takeIf { it.isNotBlank() }?.let { tickSizeStr = it }
+                        }
+                        "MIN_NOTIONAL" -> {
+                            minNotional = fo.optString("notional").toDoubleOrNull()
+                                ?: fo.optString("minNotional").toDoubleOrNull()
+                                ?: minNotional
+                        }
                     }
                 }
             }
-            map[sym] = SymbolMeta(sym, base, quote, stepSize, tickSize, qtyPrec, pricePrec)
+            val stepSize = stepSizeStr.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+            val tickSize = tickSizeStr.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 0.0001
+            map[sym] = SymbolMeta(
+                symbol = sym,
+                baseAsset = base,
+                quoteAsset = quote,
+                stepSize = stepSize,
+                tickSize = tickSize,
+                quantityPrecision = qtyPrec,
+                pricePrecision = pricePrec,
+                minQty = minQty,
+                minNotional = minNotional,
+                stepSizeStr = stepSizeStr,
+                tickSizeStr = tickSizeStr,
+                hasExchangeFilters = true
+            )
         }
         return map
     }
@@ -581,15 +652,53 @@ class BinanceApiClient {
         try {
             syncServerTimeIfNeeded(creds)
             if (markPrice <= 0.0) {
-                return@withContext OrderExecutionResult(false, errorMessage = "Invalid mark price")
+                return@withContext OrderExecutionResult(false, errorMessage = "Invalid mark price", skipped = true)
             }
+            // 1. Always load/read cached real Binance Futures exchangeInfo filters first
+            val filtersMap = try {
+                getOrFetchFuturesFilters(creds.useTestnet, requiredSymbol = symbol)
+            } catch (e: Exception) {
+                return@withContext OrderExecutionResult(
+                    success = false,
+                    errorMessage = "Could not load $symbol rules from Binance: ${e.message ?: "network error"}"
+                )
+            }
+            val meta = filtersMap[symbol]
+                ?: return@withContext OrderExecutionResult(
+                    success = false,
+                    skipped = true,
+                    errorMessage = "Skipped $symbol: not listed on Binance Futures exchangeInfo"
+                )
+
+            // 2. Round price to tickSize & quantity DOWN to stepSize using exact decimal math
+            val roundedPriceStr = formatPriceToTick(markPrice, meta)
+            val roundedPrice = roundedPriceStr.toDoubleOrNull() ?: markPrice
+            if (roundedPrice <= 0.0) {
+                return@withContext OrderExecutionResult(false, errorMessage = "Skipped $symbol: invalid tick price", skipped = true)
+            }
+
+            val rawQty = (marginUsdt * leverage) / roundedPrice
+            val formattedQty = formatQuantityToStep(rawQty, meta)
+            val roundedQty = formattedQty.toDoubleOrNull() ?: 0.0
+
+            // 3. Enforce LOT_SIZE minQty and MIN_NOTIONAL before sending any order
+            if (roundedQty <= 0.0 || (meta.minQty > 0.0 && roundedQty < meta.minQty)) {
+                return@withContext OrderExecutionResult(
+                    success = false,
+                    skipped = true,
+                    errorMessage = "Skipped $symbol: qty $formattedQty is below minQty ${formatPlain(meta.minQty)}"
+                )
+            }
+            val notional = roundedQty * roundedPrice
+            if (meta.minNotional > 0.0 && notional < meta.minNotional) {
+                return@withContext OrderExecutionResult(
+                    success = false,
+                    skipped = true,
+                    errorMessage = "Skipped $symbol: order value $${"%.2f".format(notional)} is below Binance minimum $${"%.2f".format(meta.minNotional)}"
+                )
+            }
+
             setLeverage(creds, symbol, leverage)
-            val rawQty = (marginUsdt * leverage) / markPrice
-            val meta = cachedMeta[symbol]
-            val formattedQty = formatQuantity(rawQty, meta)
-            if (formattedQty.toDoubleOrNull() == null || formattedQty.toDouble() <= 0.0) {
-                return@withContext OrderExecutionResult(false, errorMessage = "Qty below min step for $symbol")
-            }
             val apiSide = if (side == SignalSide.LONG) "BUY" else "SELL"
             val resp = signedRequest(
                 creds = creds,
@@ -607,8 +716,8 @@ class BinanceApiClient {
             OrderExecutionResult(
                 success = true,
                 orderId = obj.optLong("orderId").toString(),
-                avgPrice = obj.optString("avgPrice").toDoubleOrNull()?.takeIf { it > 0 } ?: markPrice,
-                executedQty = obj.optString("executedQty").toDoubleOrNull() ?: formattedQty.toDouble()
+                avgPrice = obj.optString("avgPrice").toDoubleOrNull()?.takeIf { it > 0 } ?: roundedPrice,
+                executedQty = obj.optString("executedQty").toDoubleOrNull() ?: roundedQty
             )
         } catch (e: Exception) {
             OrderExecutionResult(false, errorMessage = e.message ?: "Order failed")
@@ -622,8 +731,20 @@ class BinanceApiClient {
         try {
             syncServerTimeIfNeeded(creds)
             val closeSide = if (position.side == SignalSide.LONG) "SELL" else "BUY"
-            val meta = cachedMeta[position.symbol]
-            val formattedQty = formatQuantity(position.quantity, meta)
+            val meta = try {
+                getOrFetchFuturesFilters(creds.useTestnet, requiredSymbol = position.symbol)[position.symbol]
+            } catch (_: Exception) {
+                null
+            }
+            val formattedQty = formatQuantityToStep(position.quantity, meta)
+            val roundedQty = formattedQty.toDoubleOrNull() ?: 0.0
+            if (roundedQty <= 0.0) {
+                return@withContext OrderExecutionResult(
+                    success = false,
+                    skipped = true,
+                    errorMessage = "Skipped close ${position.symbol}: rounded qty is 0"
+                )
+            }
             val resp = signedRequest(
                 creds = creds,
                 method = "POST",
@@ -642,7 +763,7 @@ class BinanceApiClient {
                 success = true,
                 orderId = obj.optLong("orderId").toString(),
                 avgPrice = obj.optString("avgPrice").toDoubleOrNull()?.takeIf { it > 0 } ?: position.markPrice,
-                executedQty = obj.optString("executedQty").toDoubleOrNull() ?: position.quantity
+                executedQty = obj.optString("executedQty").toDoubleOrNull() ?: roundedQty
             )
         } catch (e: Exception) {
             OrderExecutionResult(false, errorMessage = e.message ?: "Close failed")
@@ -770,15 +891,17 @@ class BinanceApiClient {
         return sb.toString()
     }
 
-    private fun formatQuantity(rawQty: Double, meta: SymbolMeta?): String {
-        if (rawQty <= 0.0) return "0"
-        val step = meta?.stepSize ?: 0.001
-        val precision = if (step >= 1.0) 0 else max(0, (-floor(log10(step))).toInt())
-        val stepped = floor(rawQty / step) * step
-        return BigDecimal.valueOf(stepped)
-            .setScale(precision, RoundingMode.DOWN)
-            .stripTrailingZeros()
-            .toPlainString()
+    private fun formatQuantityToStep(rawQty: Double, meta: SymbolMeta?): String {
+        return formatQuantityToStepStatic(rawQty, meta)
+    }
+
+    private fun formatPriceToTick(rawPrice: Double, meta: SymbolMeta?): String {
+        return formatPriceToTickStatic(rawPrice, meta)
+    }
+
+    private fun formatPlain(value: Double): String {
+        if (value <= 0.0 || value.isNaN() || value.isInfinite()) return "0"
+        return BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
     }
 
     companion object {
@@ -786,5 +909,54 @@ class BinanceApiClient {
         private const val BINANCE_TESTNET_URL = "https://testnet.binancefuture.com"
         private const val BYBIT_PUBLIC_URL = "https://api.bybit.com"
         private const val BINANCE_VISION_URL = "https://data-api.binance.vision"
+        private const val EXCHANGE_INFO_CACHE_MS = 30 * 60_000L
+
+        /**
+         * Rounds order quantity strictly DOWN to Binance LOT_SIZE stepSize and never exceeds quantityPrecision.
+         */
+        fun formatQuantityToStepStatic(rawQty: Double, meta: SymbolMeta?): String {
+            if (rawQty <= 0.0 || rawQty.isNaN() || rawQty.isInfinite()) return "0"
+            val stepBd = try {
+                val raw = meta?.stepSizeStr?.takeIf { it.isNotBlank() } ?: "1"
+                BigDecimal(raw).stripTrailingZeros().let { if (it.compareTo(BigDecimal.ZERO) <= 0) BigDecimal.ONE else it }
+            } catch (_: Exception) {
+                BigDecimal.ONE
+            }
+            val stepScale = stepBd.scale().coerceAtLeast(0)
+            val allowedScale = if (meta != null && meta.hasExchangeFilters) {
+                minOf(stepScale, meta.quantityPrecision.coerceAtLeast(0))
+            } else {
+                stepScale
+            }
+            val qtyBd = BigDecimal.valueOf(rawQty)
+            val steps = qtyBd.divideToIntegralValue(stepBd)
+            val rounded = steps.multiply(stepBd).setScale(allowedScale, RoundingMode.DOWN)
+            if (rounded.compareTo(BigDecimal.ZERO) <= 0) return "0"
+            return rounded.stripTrailingZeros().toPlainString()
+        }
+
+        /**
+         * Rounds price to Binance PRICE_FILTER tickSize and never exceeds pricePrecision.
+         */
+        fun formatPriceToTickStatic(rawPrice: Double, meta: SymbolMeta?): String {
+            if (rawPrice <= 0.0 || rawPrice.isNaN() || rawPrice.isInfinite()) return "0"
+            val tickBd = try {
+                val raw = meta?.tickSizeStr?.takeIf { it.isNotBlank() } ?: "0.0001"
+                BigDecimal(raw).stripTrailingZeros().let { if (it.compareTo(BigDecimal.ZERO) <= 0) BigDecimal("0.0001") else it }
+            } catch (_: Exception) {
+                BigDecimal("0.0001")
+            }
+            val tickScale = tickBd.scale().coerceAtLeast(0)
+            val allowedScale = if (meta != null && meta.hasExchangeFilters) {
+                minOf(tickScale, meta.pricePrecision.coerceAtLeast(0))
+            } else {
+                tickScale
+            }
+            val priceBd = BigDecimal.valueOf(rawPrice)
+            val ticks = priceBd.divide(tickBd, 0, RoundingMode.HALF_UP)
+            val rounded = ticks.multiply(tickBd).setScale(allowedScale, RoundingMode.HALF_UP)
+            if (rounded.compareTo(BigDecimal.ZERO) <= 0) return "0"
+            return rounded.stripTrailingZeros().toPlainString()
+        }
     }
 }
