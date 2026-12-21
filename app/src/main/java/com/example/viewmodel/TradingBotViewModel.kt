@@ -113,6 +113,8 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
     private val scanSemaphore = Semaphore(12)
     @Volatile
     private var batchJobToken = 0L
+    @Volatile
+    private var isFetchingPrices = false
 
     init {
         val savedSettings = try { stateStore.loadSettings() } catch (_: Exception) { BotSettings() }
@@ -153,6 +155,7 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
 
         addLog("INIT", "Rajon RS AI Auto Bot ready • Auto Trade OFF", "INFO")
         startOneSecondLoop()
+        startLivePriceLoop()
         triggerImmediateScan(fullRefresh = true)
     }
 
@@ -190,6 +193,39 @@ class TradingBotViewModel(application: Application) : AndroidViewModel(applicati
                     // Never allow transient tick errors to kill the 1-second loop
                 }
                 delay(1000L)
+            }
+        }
+    }
+
+    private fun startLivePriceLoop() {
+        viewModelScope.launch {
+            while (isActive) {
+                delay(2000L)
+                if (isFetchingPrices) continue
+                isFetchingPrices = true
+                try {
+                    val snapshot = api.fetchAllMarketTickers()
+                    synchronized(tickerMap) {
+                        var maxVol = 1.0
+                        for (t in snapshot.tickers) {
+                            tickerMap[t.symbol] = t
+                            if (t.quoteVolume24h > maxVol) maxVol = t.quoteVolume24h
+                        }
+                        maxQuoteVolume = maxVol
+                    }
+                    _uiState.update {
+                        it.copy(
+                            feedSource = snapshot.source,
+                            totalMarketCount = tickerMap.size,
+                            marketError = null
+                        )
+                    }
+                    refreshLiveMetricsPerSecond(System.currentTimeMillis())
+                } catch (_: Exception) {
+                    _uiState.update { it.copy(feedSource = FeedSource.NONE) }
+                } finally {
+                    isFetchingPrices = false
+                }
             }
         }
     }
